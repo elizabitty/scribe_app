@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-electron/
+
+# macOS junk
+.DS_Store
+
+# Editor / tooling local config
+.claude/
+.vscode/
+.idea/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Secrets & user data (defensive — these live in ~/Documents/Scribe, never in the repo,
+# but never commit them if a copy ends up here)
+api-key.txt
+manuscripts.json
+*.env
+.env*

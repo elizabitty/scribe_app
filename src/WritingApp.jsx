@@ -1933,6 +1933,8 @@ export default function WritingApp() {
   const findInputRef = useRef(null);
   const pendingSelectRef = useRef(null);
   const saveStatusTimerRef = useRef(null);
+  const saveDebounceRef = useRef(null);   // debounces the actual disk/localStorage write
+  const pendingDataRef = useRef(null);     // latest un-persisted data (flushed on close)
   const [saveStatus, setSaveStatus] = useState("saved"); // "saved" | "saving"
   const [showGoalsModal, setShowGoalsModal] = useState(false);
   const [goalsForm, setGoalsForm] = useState({ enabled: false, manuscriptTarget: "", dailyTarget: "" });
@@ -2110,13 +2112,39 @@ export default function WritingApp() {
   }, [activeSceneId]);
 
   // ── Save data whenever it changes (after initial load) ──
+  // Debounced: writing the full manuscripts blob is expensive (IPC serialization
+  // of the whole file, plus an fsync to disk in the main process). Doing that on
+  // every keystroke is what made typing laggy on slower machines. We now coalesce
+  // rapid changes into a single write ~700ms after the last edit. A pending write
+  // is flushed immediately when the window closes so nothing is lost.
+  function writeDataNow(d) {
+    if (IS_ELECTRON) { window.scribe.saveData(d); } else { localStorage.setItem(STORAGE_KEY, JSON.stringify(d)); }
+  }
   useEffect(() => {
     if (!dataLoaded) return;
+    pendingDataRef.current = data;
     setSaveStatus("saving");
-    if (IS_ELECTRON) { window.scribe.saveData(data); } else { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
-    if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
-    saveStatusTimerRef.current = setTimeout(() => setSaveStatus("saved"), 800);
+    if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+    saveDebounceRef.current = setTimeout(() => {
+      saveDebounceRef.current = null;
+      writeDataNow(pendingDataRef.current);
+      pendingDataRef.current = null;
+      if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
+      saveStatusTimerRef.current = setTimeout(() => setSaveStatus("saved"), 300);
+    }, 700);
   }, [data, dataLoaded]);
+
+  // Flush any pending debounced save when the window is closing or unmounts.
+  useEffect(() => {
+    const flush = () => {
+      if (!saveDebounceRef.current) return;
+      clearTimeout(saveDebounceRef.current);
+      saveDebounceRef.current = null;
+      if (pendingDataRef.current != null) { writeDataNow(pendingDataRef.current); pendingDataRef.current = null; }
+    };
+    window.addEventListener("beforeunload", flush);
+    return () => { flush(); window.removeEventListener("beforeunload", flush); };
+  }, []);
 
   // ── Online/offline detection ──
   useEffect(() => {
@@ -2157,14 +2185,37 @@ export default function WritingApp() {
   }
 
   // ── scene helpers ──
+  // Immutable update of a single scene using structural sharing: instead of
+  // deep-cloning the entire active draft on every keystroke, we shallow-copy only
+  // the act → chapter → scene path to the edited scene and reuse every other
+  // reference. Behaviour is identical (scene ids are unique within a draft, and
+  // all callers assign fresh nested objects rather than mutating shared ones).
   function updateSceneInActiveDraft(manuscriptId, sceneId, updater) {
     setProjData((prev) => ({
       ...prev,
       manuscripts: prev.manuscripts.map((m) => {
         if (m.id !== manuscriptId) return m;
-        const draft = deepClone(m.drafts[m.activeDraft]);
-        forEachScene(draft, (sc) => { if (sc.id === sceneId) updater(sc); });
-        return { ...m, drafts: { ...m.drafts, [m.activeDraft]: draft } };
+        const draftKey = m.activeDraft;
+        const draft = m.drafts[draftKey];
+        if (!draft) return m;
+        let touched = false;
+        const acts = draft.acts.map((act) => {
+          let actTouched = false;
+          const chapters = act.chapters.map((ch) => {
+            let chTouched = false;
+            const scenes = ch.scenes.map((sc) => {
+              if (sc.id !== sceneId) return sc;
+              const copy = { ...sc };
+              updater(copy);
+              chTouched = actTouched = touched = true;
+              return copy;
+            });
+            return chTouched ? { ...ch, scenes } : ch;
+          });
+          return actTouched ? { ...act, chapters } : act;
+        });
+        if (!touched) return m;
+        return { ...m, drafts: { ...m.drafts, [draftKey]: { ...draft, acts } } };
       }),
     }));
   }
@@ -2285,7 +2336,11 @@ export default function WritingApp() {
 
     const today = getTodayKey();
     const oldWords = oldScene.dailyWords?.[today] || 0;
-    const newDailyWords = Math.max(0, oldWords + (countWords(newContent) - countWords(oldContent)));
+    // countWords() strips HTML via DOMParser, so compute each side once and reuse.
+    const newWordCount = countWords(newContent);
+    const oldWordCount = countWords(oldContent);
+    const wordDelta = newWordCount - oldWordCount;
+    const newDailyWords = Math.max(0, oldWords + wordDelta);
 
     updateSceneInActiveDraft(activeManuscript.id, activeSceneId, (sc) => {
       const now = Date.now();
@@ -2293,12 +2348,11 @@ export default function WritingApp() {
       // Track timestamps on text chars (use plain-text version for index fidelity)
       if (newText.length > oldText.length) for (let i = oldText.length; i < newText.length; i++) ts[i] = now;
       sc.content = newContent;
-      sc.wordCount = countWords(newContent);
+      sc.wordCount = newWordCount;
       sc.dailyWords = { ...(sc.dailyWords || {}), [today]: newDailyWords };
       sc.timestamps = ts;
     });
     // Accumulate goal daily words — only positive deltas, never decreases
-    const wordDelta = countWords(newContent) - countWords(oldContent);
     if (wordDelta > 0) {
       setProjData((prev) => ({
         ...prev,

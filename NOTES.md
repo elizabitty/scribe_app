@@ -190,7 +190,7 @@ Only the **latest** draft can be deleted (the last entry in `draftOrder`). Draft
 
 ### Propagation (parent edits flowing downstream)
 
-When you edit a scene in any draft, after a 1500ms debounce, `propagateToNextDraft()` runs. It:
+When you edit a scene in any draft, after a 600ms debounce, `propagateToNextDraft()` runs. It:
 - Finds the draft immediately after the current one in `draftOrder` (one step only, not cascading)
 - Updates that next draft's matching scene's `prevDraftContent` with the new text
 - If the next draft is `draftType === "edit"`, it also updates `sc.content` (edit mode mirrors its parent)
@@ -493,6 +493,18 @@ Character "presence" counting resolves mentions — including **aliases** and **
 ### The "narrator" alias
 
 If a character note declares the alias **`narrator`** (priority ≥ 2, i.e. as a title or explicit alias), `buildCharacterRegistry` sets `registry.narratorEntry = { key, name, fileId }`. Then both `proseMetricsFromText` and `analyzeProse` route **first-person tokens** (`I`, `I'm`, `I'll`, `I've`, `I'd` — see `isNarratorToken(raw)`) to that character instead of a generic "Narrator" bucket. Result: the character-presence list shows a single linked entry under the character's real name whose count includes all the "I" references, with no separate "Narrator" row. If no note claims the `narrator` alias, first-person tokens fall back to a generic `__narrator` ("Narrator") entry that is not linkable.
+
+---
+
+## Performance rules (typing must stay cheap)
+
+The app runs on an older Intel Mac, and `WritingApp` re-renders on every keystroke. What keeps that cheap:
+
+- **Sidebar tree** (`structureTree`) is a `useMemo` that redraws only when `structureKey` (ids + titles) or its listed UI state changes. If the tree starts showing anything new, add it to the key or the dependency list.
+- **`useStableHandler(fn)`** gives memoized UI a function whose identity never changes but which always runs the latest version. Memoized UI must call component functions through these (`onKillScene`, `onHandleSceneSelect`, ...). A direct reference could act on out-of-date text.
+- **`OpenerStatsPanel`, `CrutchWordsPanel`, `InsightsPanel`** are wrapped in `memo`. Pass them only stable props: an inline `() => ...` makes them rebuild on every keystroke again (this once cost about 75 ms per letter).
+- **Character lookups** are recomputed only when the character notes change.
+- **Autosave** waits `SAVE_DELAY_MS` after the last edit, but never longer than `SAVE_MAX_WAIT_MS` during nonstop typing, and saves at once when the window closes. Syncing to the next draft runs just before it, so one pause makes one save.
 
 ---
 

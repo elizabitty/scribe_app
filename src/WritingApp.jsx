@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, memo } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
@@ -10,6 +10,8 @@ import { Document, Packer, Paragraph, TextRun, HeadingLevel, PageBreak,
 import JSZip from "jszip";
 
 const STORAGE_KEY = "writersapp_data_v3";
+const SAVE_DELAY_MS = 700;
+const SAVE_MAX_WAIT_MS = 10000;
 
 // Are we running inside Electron?
 const IS_ELECTRON = typeof window !== "undefined" && !!window.scribe;
@@ -167,10 +169,8 @@ function replaceAllTextInHtml(html, matchText, replaceText) {
   return dom.body.innerHTML;
 }
 
-function countWords(text) {
-  const t = htmlToText(text); // strip HTML if present
-  return t.trim().split(/\s+/).filter((w) => w.length > 0).length;
-}
+function countPlainWords(t) { return t.trim().split(/\s+/).filter((w) => w.length > 0).length; }
+function countWords(text) { return countPlainWords(htmlToText(text)); } // strips HTML if present
 function getTodayKey() { const d = new Date(); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; }
 function totalWordsInDraft(draft) { if (!draft) return 0; return draft.acts.reduce((s, a) => s + a.chapters.reduce((s2, c) => s2 + c.scenes.reduce((s3, sc) => s3 + (sc.wordCount || 0), 0), 0), 0); }
 // The newest draft that actually contains prose. A freshly-created rewrite draft
@@ -497,6 +497,7 @@ const SCENE_GOAL_FIELDS = [
   { key: "author", label: "My goal as the author", hint: "What this scene needs to do" },
 ];
 const MIN_GOAL_SOURCE_CHARS = 50;
+const NO_ITEMS = []; // shared empty list, so "nothing" keeps the same identity between renders
 
 // The "original" of a scene: its text in the earliest draft before `draftKey`
 // that has any. Normally Draft 1; later only if the scene was added later.
@@ -1580,10 +1581,18 @@ function SceneEditor({ sceneId, content, onChange, isDraft1, placeholder, onEdit
   );
 }
 
+// A function whose identity never changes but which always runs the latest version
+// of `fn`. Lets memoized UI skip redraws without ever calling a stale handler.
+function useStableHandler(fn) {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...args) => ref.current(...args), []);
+}
+
 // ── OpenerStatsPanel ──────────────────────────────────────────────────────────
 // Right-panel breakdown of sentence-opener types, cluster warnings, and the
 // "not used" list (variety prompt).
-function OpenerStatsPanel({ stats, highlightOn, onToggle, onClusterClick }) {
+const OpenerStatsPanel = memo(function OpenerStatsPanel({ stats, highlightOn, onToggle, onClusterClick }) {
   const SUBTEXT = "#9a9288", DIM = "#5a5550", BORDER = "#2e2c29", CB = "#121110", ACCENT = "#b0a898";
   if (!stats) return null;
   const { total, counts, clusters } = stats;
@@ -1663,7 +1672,7 @@ function OpenerStatsPanel({ stats, highlightOn, onToggle, onClusterClick }) {
       </>)}
     </div>
   );
-}
+});
 
 // ── CrutchWordsPanel ──────────────────────────────────────────────────────────
 // Right-panel list of over-used words/phrases + the writer's personal crutch list.
@@ -1673,7 +1682,7 @@ const CRUTCH_SEVERITY = {
   low:      { dot: "rgba(220,205,40,0.95)", label: "Low" },
   personal: { dot: "rgba(70,160,250,0.95)", label: "Personal" },
 };
-function CrutchWordsPanel({ stats, highlightOn, onToggle, selectedId, onSelect, onDismiss,
+const CrutchWordsPanel = memo(function CrutchWordsPanel({ stats, highlightOn, onToggle, selectedId, onSelect, onDismiss,
                             personalWords, onAddPersonal, onRemovePersonal, inputValue, onInputChange }) {
   const SUBTEXT = "#9a9288", DIM = "#5a5550", BORDER = "#2e2c29", ACCENT = "#b0a898";
   const autoFlags = stats?.autoFlags || [];
@@ -1753,7 +1762,7 @@ function CrutchWordsPanel({ stats, highlightOn, onToggle, selectedId, onSelect, 
       </div>
     </div>
   );
-}
+});
 
 // ── SceneGoalsPanel ──────────────────────────────────────────────────────────
 // Draft 1: the author's three goals. Rewrite/edit drafts: the same editable
@@ -1808,7 +1817,7 @@ function SceneGoalsPanel({ goals, onChange, compare, guess, originalLabel, stale
 // Right-panel prose analytics: adverbs, passive voice, dialogue ratio,
 // sentence-length variety, and character presence. Click a metric to highlight
 // its spans inline in the editor.
-function InsightsPanel({ stats, selected, onSelect, hasNote, onOpenNote, onCreateNote }) {
+const InsightsPanel = memo(function InsightsPanel({ stats, selected, onSelect, hasNote, onOpenNote, onCreateNote }) {
   const SUBTEXT = "#9a9288", DIM = "#5a5550", BORDER = "#2e2c29", TEXT = "#d4cdc4";
   const isSel = (mode, name) => selected && selected.mode === mode && (name === undefined || selected.name === name);
   const toggle = (mode, name) => onSelect(isSel(mode, name) ? null : (name === undefined ? { mode } : { mode, name }));
@@ -1924,7 +1933,7 @@ function InsightsPanel({ stats, selected, onSelect, hasNote, onOpenNote, onCreat
       </div>
     </div>
   );
-}
+});
 
 // Inline rename field that reliably grabs focus + selects its text on mount.
 // Used where the rename is triggered by a button that unmounts itself (which
@@ -2044,6 +2053,7 @@ export default function WritingApp() {
   const pendingSelectRef = useRef(null);
   const saveStatusTimerRef = useRef(null);
   const saveDebounceRef = useRef(null);   // debounces the actual disk/localStorage write
+  const firstUnsavedAtRef = useRef(null);  // when the oldest unsaved change was made
   const pendingDataRef = useRef(null);     // latest un-persisted data (flushed on close)
   const [saveStatus, setSaveStatus] = useState("saved"); // "saved" | "saving"
   const [showGoalsModal, setShowGoalsModal] = useState(false);
@@ -2060,8 +2070,10 @@ export default function WritingApp() {
   const manuscripts = activeProject?.manuscripts || [];
   const activeManuscriptId = activeProject?.activeManuscriptId || null;
   const activeManuscript = manuscripts.find((m) => m.id === activeManuscriptId);
-  const knownCharacters = useMemo(() => extractKnownCharacters(activeManuscript), [activeManuscript]);
-  const characterRegistry = useMemo(() => buildCharacterRegistry(activeManuscript), [activeManuscript]);
+  // Both depend only on the character notes, not on the prose being typed.
+  const characterNotes = activeManuscript?.notes?.characters;
+  const knownCharacters = useMemo(() => extractKnownCharacters(activeManuscript), [characterNotes]);
+  const characterRegistry = useMemo(() => buildCharacterRegistry(activeManuscript), [characterNotes]);
   const activeDraft = activeManuscript?.drafts[activeManuscript?.activeDraft];
   const activeScene = activeManuscript && activeSceneId ? findSceneInDraft(activeDraft, activeSceneId) : null;
   const isDraft1 = activeDraft?.type === "draft1";
@@ -2089,7 +2101,7 @@ export default function WritingApp() {
     : null;
   const isNotesView = !!activeNote;
   const killedDarlings = activeManuscript?.killedDarlings || [];
-  const personalCrutchWords = data.settings?.personalCrutchWords || [];
+  const personalCrutchWords = data.settings?.personalCrutchWords || NO_ITEMS;
   const activeKilledDarling = killedDarlings.find((k) => k.id === activeKilledDarlingId) || null;
   const isKydView = !!activeKilledDarling;
   const isStructureView = !!activeStructureView;
@@ -2232,11 +2244,9 @@ export default function WritingApp() {
   }, [activeSceneId]);
 
   // ── Save data whenever it changes (after initial load) ──
-  // Debounced: writing the full manuscripts blob is expensive (IPC serialization
-  // of the whole file, plus an fsync to disk in the main process). Doing that on
-  // every keystroke is what made typing laggy on slower machines. We now coalesce
-  // rapid changes into a single write ~700ms after the last edit. A pending write
-  // is flushed immediately when the window closes so nothing is lost.
+  // Saving writes the whole library file, so changes are grouped into one write
+  // SAVE_DELAY_MS after the last edit. SAVE_MAX_WAIT_MS caps that wait, so a long
+  // stretch of nonstop typing still gets saved. Closing the window saves at once.
   function writeDataNow(d) {
     if (IS_ELECTRON) { window.scribe.saveData(d); } else { localStorage.setItem(STORAGE_KEY, JSON.stringify(d)); }
   }
@@ -2245,13 +2255,17 @@ export default function WritingApp() {
     pendingDataRef.current = data;
     setSaveStatus("saving");
     if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+    const now = Date.now();
+    if (firstUnsavedAtRef.current == null) firstUnsavedAtRef.current = now;
+    const delay = Math.min(SAVE_DELAY_MS, Math.max(0, firstUnsavedAtRef.current + SAVE_MAX_WAIT_MS - now));
     saveDebounceRef.current = setTimeout(() => {
       saveDebounceRef.current = null;
+      firstUnsavedAtRef.current = null;
       writeDataNow(pendingDataRef.current);
       pendingDataRef.current = null;
       if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
       saveStatusTimerRef.current = setTimeout(() => setSaveStatus("saved"), 300);
-    }, 700);
+    }, delay);
   }, [data, dataLoaded]);
 
   // Flush any pending debounced save when the window is closing or unmounts.
@@ -2398,15 +2412,12 @@ export default function WritingApp() {
       const nextKeys = getNextDraftKeys(m, fromDraftKey);
       if (nextKeys.length === 0) return prev;
       const nextKey = nextKeys[0];
-      const newDrafts = { ...m.drafts };
-      const d = deepClone(newDrafts[nextKey]);
-      forEachScene(d, (sc) => {
-        if (sc.id === sceneId) {
-          sc.prevDraftContent = newContent;
-          if (d.draftType === "edit") sc.content = newContent;
-        }
-      });
-      newDrafts[nextKey] = d;
+      const next = m.drafts[nextKey];
+      if (!findSceneInDraft(next, sceneId)) return prev;
+      const d = { ...next, acts: next.acts.map((a) => ({ ...a, chapters: a.chapters.map((c) => !c.scenes.some((sc) => sc.id === sceneId) ? c : {
+        ...c, scenes: c.scenes.map((sc) => sc.id !== sceneId ? sc : { ...sc, prevDraftContent: newContent, ...(next.draftType === "edit" ? { content: newContent } : {}) }),
+      }) })) };
+      const newDrafts = { ...m.drafts, [nextKey]: d };
       return { ...prev, manuscripts: prev.manuscripts.map((man) => man.id !== manuscriptId ? man : { ...man, drafts: newDrafts }) };
     });
   }
@@ -2456,9 +2467,9 @@ export default function WritingApp() {
 
     const today = getTodayKey();
     const oldWords = oldScene.dailyWords?.[today] || 0;
-    // countWords() strips HTML from the whole scene, so compute each side once and reuse.
-    const newWordCount = countWords(newContent);
-    const oldWordCount = countWords(oldContent);
+    // Reuse the plain text from above; stripping HTML walks the whole scene.
+    const newWordCount = countPlainWords(newText);
+    const oldWordCount = countPlainWords(oldText);
     const wordDelta = newWordCount - oldWordCount;
     const newDailyWords = Math.max(0, oldWords + wordDelta);
 
@@ -2492,7 +2503,7 @@ export default function WritingApp() {
       }
     }
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => propagateToNextDraft(activeManuscript.id, activeManuscript.activeDraft, activeSceneId, newContent), 1500);
+    saveTimer.current = setTimeout(() => propagateToNextDraft(activeManuscript.id, activeManuscript.activeDraft, activeSceneId, newContent), 600); // before the autosave below, so one pause = one save
   }
 
   // ── AI ──
@@ -3563,6 +3574,119 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
 
   const draftTypeCard = (type) => ({ flex: 1, padding: 16, borderRadius: 8, border: `2px solid ${newDraftType === type ? ACCENT : BORDER}`, cursor: "pointer", background: newDraftType === type ? ACTIVE_BG : "transparent", transition: "all 0.15s" });
 
+  const onOpenerClusterClick = useStableHandler(scrollToOpenerCluster);
+  const onDismissCrutch = useStableHandler(dismissCrutch);
+  const onAddPersonalCrutch = useStableHandler(addPersonalCrutchWord);
+  const onRemovePersonalCrutch = useStableHandler(removePersonalCrutchWord);
+  const onOpenCharacterNote = useStableHandler(openCharacterNote);
+  const onCreateCharacterNote = useStableHandler(createCharacterNote);
+  const toggleOpenerHighlight = useStableHandler(() => setOpenerHighlightOn((v) => !v));
+  const toggleCrutchHighlight = useStableHandler(() => setCrutchHighlightOn((v) => !v));
+  const onKillAct = useStableHandler(killAct);
+  const onKillChapter = useStableHandler(killChapter);
+  const onKillScene = useStableHandler(killScene);
+  const onRenameChapter = useStableHandler(renameChapter);
+  const onRenameScene = useStableHandler(renameScene);
+  const onHandleDrop = useStableHandler(handleDrop);
+  const onHandleSceneSelect = useStableHandler(handleSceneSelect);
+  const onAddScene = useStableHandler(addScene);
+  const onAddChapter = useStableHandler(addChapter);
+  const onAddAct = useStableHandler(addAct);
+
+  // The sidebar's act/chapter/scene tree shows only ids, titles and selection, so
+  // it is redrawn when those change, not on every keystroke. Anything else the tree
+  // starts to display must be added to structureKey or the dependency list, and
+  // component functions must be called through the stable on… handlers above.
+  const structureKey = activeDraft
+    ? JSON.stringify(activeDraft.acts.map((a) => [a.id, a.title, a.chapters.map((c) => [c.id, c.title, c.scenes.map((sc) => [sc.id, sc.title])])]))
+    : "";
+  const structureTree = useMemo(() => activeDraft && (
+              <div style={S.sec}>
+                <div style={S.secLabel}>Structure</div>
+                {activeDraft.acts.map((act, actIdx) => (
+                  <div key={act.id}
+                    draggable={renamingStructureId !== act.id}
+                    onDragStart={(e) => { dragItemRef.current = { type: "act", actId: act.id, id: act.id, index: actIdx }; e.dataTransfer.effectAllowed = "move"; }}
+                    onDragOver={(e) => { e.preventDefault(); setDragOverId(act.id); dragOverItemRef.current = { type: "act", actId: act.id, id: act.id, index: actIdx }; }}
+                    onDrop={onHandleDrop}
+                    onDragEnd={() => { dragItemRef.current = null; dragOverItemRef.current = null; setDragOverId(null); }}>
+                    <div style={{ ...S.treeHdr(0), justifyContent: "space-between", cursor: "grab", background: activeStructureView?.type === "act" && activeStructureView?.actId === act.id ? ACTIVE_BG : "transparent", borderLeft: `2px solid ${activeStructureView?.type === "act" && activeStructureView?.actId === act.id ? ACCENT : "transparent"}`, borderTop: dragOverId === act.id ? `2px solid ${ACCENT}` : "2px solid transparent" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, flex: 1, overflow: "hidden", cursor: "pointer" }}
+                        onClick={() => { setActiveStructureView({ type: "act", actId: act.id }); setActiveSceneId(null); setActiveNote(null); setActiveKilledDarlingId(null); }}>
+                        <span style={{ fontSize: 10, color: DIM, flexShrink: 0 }} onClick={(e) => { e.stopPropagation(); toggleSidebar(act.id); }}>{sidebarExpanded[act.id] === false ? "▶" : "▼"}</span>
+                        <span style={{ fontSize: 14, color: "#a09890", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>📖 {act.title}</span>
+                      </div>
+                      {activeDraft.acts.length > 1 && (
+                        <span title="Send to Kill Your Darlings" onClick={(e) => { e.stopPropagation(); onKillAct(act.id); }}
+                          style={{ fontSize: 11, color: DIM, cursor: "pointer", flexShrink: 0, opacity: 0.5, paddingRight: 4, lineHeight: 1 }}>✕</span>
+                      )}
+                    </div>
+                    {sidebarExpanded[act.id] !== false && act.chapters.map((ch, chIdx) => (
+                      <div key={ch.id}
+                        draggable={renamingStructureId !== ch.id}
+                        onDragStart={(e) => { e.stopPropagation(); dragItemRef.current = { type: "chapter", actId: act.id, chapterId: ch.id, id: ch.id, index: chIdx }; e.dataTransfer.effectAllowed = "move"; }}
+                        onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setDragOverId(ch.id); dragOverItemRef.current = { type: "chapter", actId: act.id, chapterId: ch.id, id: ch.id, index: chIdx }; }}
+                        onDrop={(e) => { e.stopPropagation(); onHandleDrop(e); }}
+                        onDragEnd={(e) => { e.stopPropagation(); dragItemRef.current = null; dragOverItemRef.current = null; setDragOverId(null); }}>
+                        <div style={{ ...S.treeHdr(1), justifyContent: "space-between", cursor: "grab", background: activeStructureView?.type === "chapter" && activeStructureView?.chapterId === ch.id ? ACTIVE_BG : "transparent", borderLeft: `2px solid ${activeStructureView?.type === "chapter" && activeStructureView?.chapterId === ch.id ? ACCENT : "transparent"}`, borderTop: dragOverId === ch.id ? `2px solid ${ACCENT}` : "2px solid transparent" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, flex: 1, overflow: "hidden", cursor: "pointer" }}
+                            onClick={() => { if (renamingStructureId !== ch.id) { setActiveStructureView({ type: "chapter", actId: act.id, chapterId: ch.id }); setActiveSceneId(null); setActiveNote(null); setActiveKilledDarlingId(null); } }}>
+                            <span style={{ fontSize: 9, color: DIM, flexShrink: 0 }} onClick={(e) => { e.stopPropagation(); toggleSidebar(ch.id); }}>{sidebarExpanded[ch.id] === false ? "▶" : "▼"}</span>
+                            {renamingStructureId === ch.id ? (
+                              <input autoFocus value={renameValue} onChange={(e) => setRenameValue(e.target.value)}
+                                onBlur={() => onRenameChapter(act.id, ch.id, renameValue)}
+                                onKeyDown={(e) => { if (e.key === "Enter") onRenameChapter(act.id, ch.id, renameValue); if (e.key === "Escape") setRenamingStructureId(null); e.stopPropagation(); }}
+                                onClick={(e) => e.stopPropagation()}
+                                style={{ background: "transparent", border: "none", outline: "none", color: "#d4cdc4", fontSize: 12, fontFamily: "inherit", width: "100%", padding: 0 }} />
+                            ) : (
+                              <span style={{ fontSize: 14, color: "#8a8278", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                onDoubleClick={(e) => { e.stopPropagation(); setRenamingStructureId(ch.id); setRenameValue(ch.title); }}>
+                                📄 {ch.title}
+                              </span>
+                            )}
+                          </div>
+                          <span title="Send to Kill Your Darlings" onClick={(e) => { e.stopPropagation(); onKillChapter(act.id, ch.id); }}
+                            style={{ fontSize: 11, color: DIM, cursor: "pointer", flexShrink: 0, opacity: 0.5, paddingRight: 4, lineHeight: 1 }}>✕</span>
+                        </div>
+                        {sidebarExpanded[ch.id] !== false && ch.scenes.map((sc, scIdx) => (
+                          <div key={sc.id}
+                            draggable={renamingStructureId !== sc.id}
+                            onDragStart={(e) => { e.stopPropagation(); dragItemRef.current = { type: "scene", actId: act.id, chapterId: ch.id, sceneId: sc.id, id: sc.id, index: scIdx }; e.dataTransfer.effectAllowed = "move"; }}
+                            onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setDragOverId(sc.id); dragOverItemRef.current = { type: "scene", actId: act.id, chapterId: ch.id, sceneId: sc.id, id: sc.id, index: scIdx }; }}
+                            onDrop={(e) => { e.stopPropagation(); onHandleDrop(e); }}
+                            onDragEnd={(e) => { e.stopPropagation(); dragItemRef.current = null; dragOverItemRef.current = null; setDragOverId(null); }}
+                            style={{ ...S.treeItem(activeSceneId === sc.id && !isNotesView && !isKydView && !isStructureView, 2), justifyContent: "space-between", paddingRight: 4, cursor: "grab", borderTop: dragOverId === sc.id ? `2px solid ${ACCENT}` : "2px solid transparent" }}>
+                            <span style={{ display: "flex", alignItems: "center", gap: 5, flex: 1, overflow: "hidden" }} onClick={() => { if (renamingStructureId !== sc.id) onHandleSceneSelect(sc.id); }}>
+                              <span style={{ fontSize: 12, flexShrink: 0 }}>◆</span>
+                              {renamingStructureId === sc.id ? (
+                                <input autoFocus value={renameValue} onChange={(e) => setRenameValue(e.target.value)}
+                                  onBlur={() => onRenameScene(act.id, ch.id, sc.id, renameValue)}
+                                  onKeyDown={(e) => { if (e.key === "Enter") onRenameScene(act.id, ch.id, sc.id, renameValue); if (e.key === "Escape") setRenamingStructureId(null); e.stopPropagation(); }}
+                                  onClick={(e) => e.stopPropagation()}
+                                  style={{ background: "transparent", border: "none", outline: "none", color: "#d4cdc4", fontSize: 12, fontFamily: "inherit", width: "100%", padding: 0 }} />
+                              ) : (
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                  onDoubleClick={(e) => { e.stopPropagation(); setRenamingStructureId(sc.id); setRenameValue(sc.title); }}>
+                                  {sc.title}
+                                </span>
+                              )}
+                            </span>
+                            <span title="Send to Kill Your Darlings" onClick={(e) => { e.stopPropagation(); onKillScene(act.id, ch.id, sc.id); }}
+                              style={{ fontSize: 10, color: DIM, cursor: "pointer", flexShrink: 0, opacity: 0.5, marginLeft: 2, lineHeight: 1 }}>✕</span>
+                          </div>
+                        ))}
+                        <div style={S.addBtn(2)} onClick={() => onAddScene(act.id, ch.id)}><span style={{ fontSize: 10 }}>+</span> scene</div>
+                      </div>
+                    ))}
+                    <div style={S.addBtn(1)} onClick={() => onAddChapter(act.id)}><span style={{ fontSize: 10 }}>+</span> chapter</div>
+                  </div>
+                ))}
+                {isDraft1 && <div style={S.addBtn(0)} onClick={onAddAct}><span style={{ fontSize: 10 }}>+</span> act</div>}
+
+              </div>
+  ), [structureKey, activeManuscript?.id, activeManuscript?.activeDraft, isDraft1, sidebarExpanded, activeStructureView,
+    renamingStructureId, renameValue, dragOverId, activeSceneId, isNotesView, isKydView, isStructureView]);
+
   return (
     <div style={S.app}>
       <style>{`
@@ -3657,91 +3781,7 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
             </div>
 
             {/* STRUCTURE */}
-            {activeDraft && (
-              <div style={S.sec}>
-                <div style={S.secLabel}>Structure</div>
-                {activeDraft.acts.map((act, actIdx) => (
-                  <div key={act.id}
-                    draggable={renamingStructureId !== act.id}
-                    onDragStart={(e) => { dragItemRef.current = { type: "act", actId: act.id, id: act.id, index: actIdx }; e.dataTransfer.effectAllowed = "move"; }}
-                    onDragOver={(e) => { e.preventDefault(); setDragOverId(act.id); dragOverItemRef.current = { type: "act", actId: act.id, id: act.id, index: actIdx }; }}
-                    onDrop={handleDrop}
-                    onDragEnd={() => { dragItemRef.current = null; dragOverItemRef.current = null; setDragOverId(null); }}>
-                    <div style={{ ...S.treeHdr(0), justifyContent: "space-between", cursor: "grab", background: activeStructureView?.type === "act" && activeStructureView?.actId === act.id ? ACTIVE_BG : "transparent", borderLeft: `2px solid ${activeStructureView?.type === "act" && activeStructureView?.actId === act.id ? ACCENT : "transparent"}`, borderTop: dragOverId === act.id ? `2px solid ${ACCENT}` : "2px solid transparent" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 5, flex: 1, overflow: "hidden", cursor: "pointer" }}
-                        onClick={() => { setActiveStructureView({ type: "act", actId: act.id }); setActiveSceneId(null); setActiveNote(null); setActiveKilledDarlingId(null); }}>
-                        <span style={{ fontSize: 10, color: DIM, flexShrink: 0 }} onClick={(e) => { e.stopPropagation(); toggleSidebar(act.id); }}>{sidebarExpanded[act.id] === false ? "▶" : "▼"}</span>
-                        <span style={{ fontSize: 14, color: "#a09890", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>📖 {act.title}</span>
-                      </div>
-                      {activeDraft.acts.length > 1 && (
-                        <span title="Send to Kill Your Darlings" onClick={(e) => { e.stopPropagation(); killAct(act.id); }}
-                          style={{ fontSize: 11, color: DIM, cursor: "pointer", flexShrink: 0, opacity: 0.5, paddingRight: 4, lineHeight: 1 }}>✕</span>
-                      )}
-                    </div>
-                    {sidebarExpanded[act.id] !== false && act.chapters.map((ch, chIdx) => (
-                      <div key={ch.id}
-                        draggable={renamingStructureId !== ch.id}
-                        onDragStart={(e) => { e.stopPropagation(); dragItemRef.current = { type: "chapter", actId: act.id, chapterId: ch.id, id: ch.id, index: chIdx }; e.dataTransfer.effectAllowed = "move"; }}
-                        onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setDragOverId(ch.id); dragOverItemRef.current = { type: "chapter", actId: act.id, chapterId: ch.id, id: ch.id, index: chIdx }; }}
-                        onDrop={(e) => { e.stopPropagation(); handleDrop(e); }}
-                        onDragEnd={(e) => { e.stopPropagation(); dragItemRef.current = null; dragOverItemRef.current = null; setDragOverId(null); }}>
-                        <div style={{ ...S.treeHdr(1), justifyContent: "space-between", cursor: "grab", background: activeStructureView?.type === "chapter" && activeStructureView?.chapterId === ch.id ? ACTIVE_BG : "transparent", borderLeft: `2px solid ${activeStructureView?.type === "chapter" && activeStructureView?.chapterId === ch.id ? ACCENT : "transparent"}`, borderTop: dragOverId === ch.id ? `2px solid ${ACCENT}` : "2px solid transparent" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 5, flex: 1, overflow: "hidden", cursor: "pointer" }}
-                            onClick={() => { if (renamingStructureId !== ch.id) { setActiveStructureView({ type: "chapter", actId: act.id, chapterId: ch.id }); setActiveSceneId(null); setActiveNote(null); setActiveKilledDarlingId(null); } }}>
-                            <span style={{ fontSize: 9, color: DIM, flexShrink: 0 }} onClick={(e) => { e.stopPropagation(); toggleSidebar(ch.id); }}>{sidebarExpanded[ch.id] === false ? "▶" : "▼"}</span>
-                            {renamingStructureId === ch.id ? (
-                              <input autoFocus value={renameValue} onChange={(e) => setRenameValue(e.target.value)}
-                                onBlur={() => renameChapter(act.id, ch.id, renameValue)}
-                                onKeyDown={(e) => { if (e.key === "Enter") renameChapter(act.id, ch.id, renameValue); if (e.key === "Escape") setRenamingStructureId(null); e.stopPropagation(); }}
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ background: "transparent", border: "none", outline: "none", color: "#d4cdc4", fontSize: 12, fontFamily: "inherit", width: "100%", padding: 0 }} />
-                            ) : (
-                              <span style={{ fontSize: 14, color: "#8a8278", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                                onDoubleClick={(e) => { e.stopPropagation(); setRenamingStructureId(ch.id); setRenameValue(ch.title); }}>
-                                📄 {ch.title}
-                              </span>
-                            )}
-                          </div>
-                          <span title="Send to Kill Your Darlings" onClick={(e) => { e.stopPropagation(); killChapter(act.id, ch.id); }}
-                            style={{ fontSize: 11, color: DIM, cursor: "pointer", flexShrink: 0, opacity: 0.5, paddingRight: 4, lineHeight: 1 }}>✕</span>
-                        </div>
-                        {sidebarExpanded[ch.id] !== false && ch.scenes.map((sc, scIdx) => (
-                          <div key={sc.id}
-                            draggable={renamingStructureId !== sc.id}
-                            onDragStart={(e) => { e.stopPropagation(); dragItemRef.current = { type: "scene", actId: act.id, chapterId: ch.id, sceneId: sc.id, id: sc.id, index: scIdx }; e.dataTransfer.effectAllowed = "move"; }}
-                            onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setDragOverId(sc.id); dragOverItemRef.current = { type: "scene", actId: act.id, chapterId: ch.id, sceneId: sc.id, id: sc.id, index: scIdx }; }}
-                            onDrop={(e) => { e.stopPropagation(); handleDrop(e); }}
-                            onDragEnd={(e) => { e.stopPropagation(); dragItemRef.current = null; dragOverItemRef.current = null; setDragOverId(null); }}
-                            style={{ ...S.treeItem(activeSceneId === sc.id && !isNotesView && !isKydView && !isStructureView, 2), justifyContent: "space-between", paddingRight: 4, cursor: "grab", borderTop: dragOverId === sc.id ? `2px solid ${ACCENT}` : "2px solid transparent" }}>
-                            <span style={{ display: "flex", alignItems: "center", gap: 5, flex: 1, overflow: "hidden" }} onClick={() => { if (renamingStructureId !== sc.id) handleSceneSelect(sc.id); }}>
-                              <span style={{ fontSize: 12, flexShrink: 0 }}>◆</span>
-                              {renamingStructureId === sc.id ? (
-                                <input autoFocus value={renameValue} onChange={(e) => setRenameValue(e.target.value)}
-                                  onBlur={() => renameScene(act.id, ch.id, sc.id, renameValue)}
-                                  onKeyDown={(e) => { if (e.key === "Enter") renameScene(act.id, ch.id, sc.id, renameValue); if (e.key === "Escape") setRenamingStructureId(null); e.stopPropagation(); }}
-                                  onClick={(e) => e.stopPropagation()}
-                                  style={{ background: "transparent", border: "none", outline: "none", color: "#d4cdc4", fontSize: 12, fontFamily: "inherit", width: "100%", padding: 0 }} />
-                              ) : (
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                                  onDoubleClick={(e) => { e.stopPropagation(); setRenamingStructureId(sc.id); setRenameValue(sc.title); }}>
-                                  {sc.title}
-                                </span>
-                              )}
-                            </span>
-                            <span title="Send to Kill Your Darlings" onClick={(e) => { e.stopPropagation(); killScene(act.id, ch.id, sc.id); }}
-                              style={{ fontSize: 10, color: DIM, cursor: "pointer", flexShrink: 0, opacity: 0.5, marginLeft: 2, lineHeight: 1 }}>✕</span>
-                          </div>
-                        ))}
-                        <div style={S.addBtn(2)} onClick={() => addScene(act.id, ch.id)}><span style={{ fontSize: 10 }}>+</span> scene</div>
-                      </div>
-                    ))}
-                    <div style={S.addBtn(1)} onClick={() => addChapter(act.id)}><span style={{ fontSize: 10 }}>+</span> chapter</div>
-                  </div>
-                ))}
-                {isDraft1 && <div style={S.addBtn(0)} onClick={addAct}><span style={{ fontSize: 10 }}>+</span> act</div>}
-
-              </div>
-            )}
+            {structureTree}
 
             {/* NOTES — sections with files */}
             <div style={S.sec}>
@@ -4341,21 +4381,21 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
                     <OpenerStatsPanel
                       stats={openerStats}
                       highlightOn={openerHighlightOn}
-                      onToggle={() => setOpenerHighlightOn((v) => !v)}
-                      onClusterClick={scrollToOpenerCluster}
+                      onToggle={toggleOpenerHighlight}
+                      onClusterClick={onOpenerClusterClick}
                     />
                   )}
                   {isEditMode && (
                     <CrutchWordsPanel
                       stats={crutchStats}
                       highlightOn={crutchHighlightOn}
-                      onToggle={() => setCrutchHighlightOn((v) => !v)}
+                      onToggle={toggleCrutchHighlight}
                       selectedId={selectedCrutchId}
                       onSelect={setSelectedCrutchId}
-                      onDismiss={dismissCrutch}
+                      onDismiss={onDismissCrutch}
                       personalWords={personalCrutchWords}
-                      onAddPersonal={addPersonalCrutchWord}
-                      onRemovePersonal={removePersonalCrutchWord}
+                      onAddPersonal={onAddPersonalCrutch}
+                      onRemovePersonal={onRemovePersonalCrutch}
                       inputValue={crutchInput}
                       onInputChange={setCrutchInput}
                     />
@@ -4365,8 +4405,8 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
                       stats={insightStats}
                       selected={selectedInsight}
                       onSelect={setSelectedInsight}
-                      onOpenNote={openCharacterNote}
-                      onCreateNote={createCharacterNote}
+                      onOpenNote={onOpenCharacterNote}
+                      onCreateNote={onCreateCharacterNote}
                     />
                   )}
                   {isEditMode && (

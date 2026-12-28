@@ -261,7 +261,7 @@ ipcMain.handle('backup:restore', (_event, fileName) => {
 ipcMain.handle('data:save', (_event, data) => {
   const filePath = getDataFilePath()
   const tmpPath = filePath + '.tmp'
-  const json = JSON.stringify(data, null, 2)
+  const json = JSON.stringify(data) // compact: about a third smaller than indented, and written twice per save
   // Atomic write: fully write + flush the temp file, then rename over the real
   // file. rename(2) is atomic on the same volume, so a crash mid-write can never
   // leave a half-written manuscripts.json.

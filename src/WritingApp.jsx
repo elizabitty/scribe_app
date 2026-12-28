@@ -13,6 +13,9 @@ const STORAGE_KEY = "writersapp_data_v3";
 
 // Are we running inside Electron?
 const IS_ELECTRON = typeof window !== "undefined" && !!window.scribe;
+// macOS uses inset traffic-light buttons (close/minimize/zoom) in the top-left.
+// When the sidebar is collapsed the toolbar slides under them, so we pad it clear.
+const IS_MAC = IS_ELECTRON && window.scribe.platform === "darwin";
 
 const NOTE_SECTION_DEFAULTS = {
   plot: { icon: "🗺", label: "Plot", defaultFiles: [{ title: "Plot Outline", content: "PLOT OUTLINE\n============\n\nPREMISE\n-------\n\n\nTHREE-ACT STRUCTURE\n-------------------\nAct 1 — Setup:\n\nAct 2 — Confrontation:\n\nAct 3 — Resolution:\n\n\nKEY PLOT POINTS\n---------------\n1.\n2.\n3.\n4.\n5.\n\nTHEMES\n------\n\nSUBPLOTS\n--------\n" }] },
@@ -481,6 +484,63 @@ function getNextDraftKeys(manuscript, draftKey) {
   const order = manuscript.draftOrder || [];
   const idx = order.indexOf(draftKey);
   return idx < 0 ? [] : order.slice(idx + 1);
+}
+
+// ── Scene goals ──────────────────────────────────────────────────────────────
+// The author's goals live at manuscript level, keyed by scene id
+// (manuscript.sceneGoals[sceneId]). Scene ids are identical in every draft, so
+// one copy is shared by all of them. The AI's reading is stored separately in
+// manuscript.sceneGoalGuesses[sceneId] = { overall, scene, author, sourceHash }.
+const SCENE_GOAL_FIELDS = [
+  { key: "overall", label: "MC's overall goal", hint: "What the main character wants across the story" },
+  { key: "scene", label: "MC's goal in this scene", hint: "What they want right now" },
+  { key: "author", label: "My goal as the author", hint: "What this scene needs to do" },
+];
+const MIN_GOAL_SOURCE_CHARS = 50;
+
+// The "original" of a scene: its text in the earliest draft before `draftKey`
+// that has any. Normally Draft 1; later only if the scene was added later.
+function getOriginalScene(manuscript, draftKey, sceneId) {
+  if (!manuscript || !sceneId) return null;
+  for (const k of manuscript.draftOrder || []) {
+    if (k === draftKey) break;
+    const draft = manuscript.drafts[k];
+    const sc = draft && findSceneInDraft(draft, sceneId);
+    const text = sc ? htmlToText(sc.content || "") : "";
+    if (text) return { text, label: draft.label };
+  }
+  return null;
+}
+// Small non-cryptographic hash, used to notice that the original has changed.
+function hashText(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return `${text.length}:${h.toString(36)}`;
+}
+// Takes ONLY the scene text. The author's own goals must never be added here:
+// the point of the comparison is that the AI hasn't seen them.
+function buildSceneGoalPrompt(sceneText) {
+  return `You are a perceptive fiction reader. Read the scene below and infer, from the text alone, what its goals appear to be. Describe what the scene actually conveys on the page, not what would be ideal.
+
+Return ONLY a JSON object (no markdown, no preamble) with exactly these string keys:
+"overall": the main character's overall goal, the larger thing they seem to want beyond this scene
+"scene": the main character's immediate goal within this scene
+"author": what the author seems to be trying to accomplish with this scene (for example plot, character, tone, or information for the reader)
+
+Each value is one plain sentence of at most 25 words. If the scene does not make one of them clear, say so in that value instead of inventing an answer.
+
+Scene:
+
+${sceneText}`;
+}
+function parseSceneGoalGuess(text) {
+  const raw = (text || "").match(/\{[\s\S]*\}/)?.[0];
+  if (!raw) throw new Error("The AI's answer wasn't readable.");
+  const obj = JSON.parse(raw);
+  const out = {};
+  for (const { key } of SCENE_GOAL_FIELDS) out[key] = typeof obj[key] === "string" ? obj[key].trim() : "";
+  if (!Object.values(out).some(Boolean)) throw new Error("The AI's answer was empty.");
+  return out;
 }
 
 // Migrate old flat notes format → new per-file format
@@ -1695,6 +1755,55 @@ function CrutchWordsPanel({ stats, highlightOn, onToggle, selectedId, onSelect, 
   );
 }
 
+// ── SceneGoalsPanel ──────────────────────────────────────────────────────────
+// Draft 1: the author's three goals. Rewrite/edit drafts: the same editable
+// goals on the left, the AI's blind reading of the original on the right.
+function SceneGoalsPanel({ goals, onChange, compare, guess, originalLabel, stale, loading, message, canRead, onRead }) {
+  const SUBTEXT = "#9a9288", BORDER = "#2e2c29", TEXT = "#d4cdc4", GOLD = "#d8b46a", BLUE = "#6a9abf";
+  const colHead = { fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", flex: 1, minWidth: 0 };
+  const box = { flex: 1, minWidth: 0, boxSizing: "border-box", padding: "6px 7px", borderRadius: 4, fontSize: 12.5, lineHeight: 1.45, color: TEXT, fontFamily: "inherit", overflowWrap: "break-word" };
+  return (
+    <div style={{ marginBottom: 16, paddingBottom: 14, borderBottom: `1px solid ${BORDER}` }}>
+      <div style={{ fontSize: 13, color: GOLD, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 8 }}>◎ Scene goals</div>
+      {compare && (
+        <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+          <div style={{ ...colHead, color: GOLD }}>Yours</div>
+          <div style={{ ...colHead, color: BLUE }}>AI's read</div>
+        </div>
+      )}
+      {SCENE_GOAL_FIELDS.map(({ key, label, hint }) => (
+        <div key={key} style={{ marginBottom: 10 }}>
+          <div title={hint} style={{ fontSize: 12, color: SUBTEXT, marginBottom: 4 }}>{label}</div>
+          <div style={{ display: "flex", gap: 6, alignItems: "stretch" }}>
+            <textarea
+              aria-label={label}
+              value={goals?.[key] || ""}
+              onChange={(e) => onChange(key, e.target.value)}
+              placeholder={compare ? "" : hint}
+              style={{ ...box, background: "#1a1917", border: "1px solid #3a3830", resize: "none", minHeight: 48, fieldSizing: "content" }}
+            />
+            {compare && (
+              <div style={{ ...box, background: "#151a1f", border: "1px solid #263440", minHeight: 48, opacity: loading ? 0.6 : 1 }}>
+                {guess?.[key] || (loading ? "Reading…" : "")}
+              </div>
+            )}
+          </div>
+        </div>
+      ))}
+      {compare && (
+        <div style={{ fontSize: 11.5, color: SUBTEXT, lineHeight: 1.5 }}>
+          {message || (stale ? `${originalLabel} has changed since this read.` : guess ? `Based only on ${originalLabel}. The AI never sees your goals.` : "")}
+          {canRead && !loading && (
+            <button onClick={onRead} style={{ background: "transparent", border: "none", padding: 0, marginLeft: 6, color: BLUE, fontSize: 11.5, cursor: "pointer", textDecoration: "underline", fontFamily: "inherit" }}>
+              {guess ? "Read again" : "Try again"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── InsightsPanel ─────────────────────────────────────────────────────────────
 // Right-panel prose analytics: adverbs, passive voice, dialogue ratio,
 // sentence-length variety, and character presence. Click a metric to highlight
@@ -1889,6 +1998,7 @@ export default function WritingApp() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSuggestions, setAiSuggestions] = useState([]);
   const [rewriteSummary, setRewriteSummary] = useState("");
+  const [goalReadStatus, setGoalReadStatus] = useState({}); // sceneId -> { loading } | { error }
   // sentence-opener analysis (Draft-Editing view)
   const [openerHighlightOn, setOpenerHighlightOn] = useState(true);
   const [openerStats, setOpenerStats] = useState(null);
@@ -1964,6 +2074,16 @@ export default function WritingApp() {
     (s, a) => s + a.chapters.reduce((s2, c) => s2 + c.scenes.reduce((s3, sc) => s3 + (sc.wordCount || 0), 0), 0), 0) || 0;
   const prevDraftKey = activeManuscript ? getPrevDraftKey(activeManuscript, activeManuscript.activeDraft) : null;
   const prevDraft = prevDraftKey ? activeManuscript?.drafts[prevDraftKey] : null;
+  // Scene goals: shared across drafts; the AI comparison only exists after Draft 1.
+  const compareGoals = !!activeScene && !isDraft1;
+  const originalScene = useMemo(
+    () => (compareGoals ? getOriginalScene(activeManuscript, activeManuscript.activeDraft, activeSceneId) : null),
+    [compareGoals, activeManuscript?.drafts, activeManuscript?.activeDraft, activeSceneId]
+  );
+  const originalHash = useMemo(() => (originalScene ? hashText(originalScene.text) : null), [originalScene]);
+  const canReadGoals = !!originalScene && originalScene.text.length >= MIN_GOAL_SOURCE_CHARS && isOnline && (!IS_ELECTRON || !!apiKey);
+  const activeGoalGuess = activeManuscript?.sceneGoalGuesses?.[activeSceneId] || null;
+  const activeGoalStatus = goalReadStatus[activeSceneId] || null;
   const activeNoteFile = activeNote && activeManuscript
     ? (activeManuscript.notes[activeNote.section] || []).find((f) => f.id === activeNote.fileId)
     : null;
@@ -2336,7 +2456,7 @@ export default function WritingApp() {
 
     const today = getTodayKey();
     const oldWords = oldScene.dailyWords?.[today] || 0;
-    // countWords() strips HTML via DOMParser, so compute each side once and reuse.
+    // countWords() strips HTML from the whole scene, so compute each side once and reuse.
     const newWordCount = countWords(newContent);
     const oldWordCount = countWords(oldContent);
     const wordDelta = newWordCount - oldWordCount;
@@ -2404,6 +2524,64 @@ export default function WritingApp() {
       setAiSuggestions(JSON.parse(text.replace(/```json|```/g, "").trim()));
     } catch { setAiSuggestions([{ type: "info", text: "Couldn't load suggestions right now. Your writing is probably perfect already." }]); }
     setAiLoading(false);
+  }
+
+  function updateSceneGoal(sceneId, key, value) {
+    setProjData((prev) => ({
+      ...prev,
+      manuscripts: prev.manuscripts.map((m) => m.id !== activeManuscript.id ? m : {
+        ...m, sceneGoals: { ...(m.sceneGoals || {}), [sceneId]: { ...(m.sceneGoals?.[sceneId] || {}), [key]: value } },
+      }),
+    }));
+  }
+
+  // Ask the AI what the original scene's goals seem to be. Saved with the book so
+  // reopening the scene, or opening it in another draft, doesn't call the API again.
+  async function readSceneGoals(manuscriptId, sceneId, original) {
+    setGoalReadStatus((s) => ({ ...s, [sceneId]: { loading: true } }));
+    try {
+      const payload = {
+        model: "claude-haiku-4-5",
+        max_tokens: 600,
+        messages: [{ role: "user", content: buildSceneGoalPrompt(original.text.slice(0, 200000)) }],
+      };
+      let d;
+      if (IS_ELECTRON) {
+        d = await window.scribe.apiChat(payload);
+      } else {
+        const resp = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        d = await resp.json();
+        if (!resp.ok) throw new Error(d?.error?.message || `API ${resp.status}`);
+      }
+      const guess = { ...parseSceneGoalGuess(d.content?.find((c) => c.type === "text")?.text), sourceHash: hashText(original.text) };
+      setProjData((prev) => ({
+        ...prev,
+        manuscripts: prev.manuscripts.map((m) => m.id !== manuscriptId ? m : {
+          ...m, sceneGoalGuesses: { ...(m.sceneGoalGuesses || {}), [sceneId]: guess },
+        }),
+      }));
+      setGoalReadStatus((s) => ({ ...s, [sceneId]: null }));
+    } catch (err) {
+      setGoalReadStatus((s) => ({ ...s, [sceneId]: { error: err?.message || String(err) } }));
+    }
+  }
+
+  // First time a scene is opened in a rewrite/edit draft, read it automatically.
+  // After that (or after an error) it only re-reads when asked.
+  useEffect(() => {
+    if (!compareGoals || !canReadGoals || activeGoalGuess || activeGoalStatus) return;
+    readSceneGoals(activeManuscript.id, activeSceneId, originalScene);
+  }, [compareGoals, canReadGoals, activeGoalGuess, activeGoalStatus, activeSceneId]);
+
+  function sceneGoalMessage() {
+    if (activeGoalStatus?.loading) return "";
+    if (activeGoalStatus?.error) return `Couldn't read this scene: ${activeGoalStatus.error}`;
+    if (activeGoalGuess) return "";
+    if (!originalScene) return "No earlier version of this scene to read.";
+    if (originalScene.text.length < MIN_GOAL_SOURCE_CHARS) return `The ${originalScene.label} version is too short to read.`;
+    if (!isOnline) return "You're offline. The AI's read needs an internet connection.";
+    if (IS_ELECTRON && !apiKey) return "Add your API key (🔑) to get the AI's read.";
+    return "";
   }
 
   async function loadRewriteSummary(rawContent, prevDraftLabel) {
@@ -3783,7 +3961,9 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
           </div>
         ) : (<>
           {/* TOOLBAR */}
-          <div style={S.toolbar}>
+          {/* When the sidebar is collapsed on macOS, the toolbar starts at the window's
+              left edge and the ☰ toggle lands under the traffic-light buttons — pad it clear. */}
+          <div style={(!sidebarOpen && IS_MAC) ? { ...S.toolbar, paddingLeft: 84 } : S.toolbar}>
             {/* left panel toggle */}
             <button style={S.panelToggleBtn} onClick={() => setSidebarOpen((v) => !v)} title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}>
               <span style={{ fontSize: 13 }}>☰</span>
@@ -4066,6 +4246,19 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
               {/* RIGHT PANEL */}
               <div style={S.rightPanel(rightPanelOpen)}>
                 {rightPanelOpen && (<>
+                  <SceneGoalsPanel
+                    key={activeSceneId}
+                    goals={activeManuscript.sceneGoals?.[activeSceneId]}
+                    onChange={(key, value) => updateSceneGoal(activeSceneId, key, value)}
+                    compare={compareGoals}
+                    guess={activeGoalGuess}
+                    originalLabel={originalScene?.label || "the original"}
+                    stale={!!activeGoalGuess && !!originalHash && activeGoalGuess.sourceHash !== originalHash}
+                    loading={!!activeGoalStatus?.loading}
+                    message={sceneGoalMessage()}
+                    canRead={canReadGoals && !!(activeGoalGuess || activeGoalStatus?.error)}
+                    onRead={() => readSceneGoals(activeManuscript.id, activeSceneId, originalScene)}
+                  />
                   {(isDraft1 || isRewriteMode) && (
                     <div style={S.wordsWorthWrap(wordsWorthShaking)}>
                       {/* header */}

@@ -45,7 +45,7 @@ Dev mode opens DevTools in a detached window automatically.
 
 Everything is one JSON blob. In Electron it saves to `~/Documents/Scribe/` (manuscripts JSON). In browser it uses `localStorage` with key `writersapp_data_v3`.
 
-**Top level is now PROJECTS, not manuscripts.** A project holds one book or a whole series (its `manuscripts[]`). The old flat `{ manuscripts, activeManuscriptId }` shape is auto-migrated into a single "My Project" by `normalizeData()` on load. The storage key is still `writersapp_data_v3` — the projects wrapping is handled by normalization, not a key bump.
+**Top level is now PROJECTS, not manuscripts.** A project holds one book or a whole series (its `manuscripts[]`). The old flat `{ manuscripts, activeManuscriptId }` shape is auto-migrated into a single "My Project" by `migrateLoadedData()` on load. The storage key is still `writersapp_data_v3` — the projects wrapping is handled by normalization, not a key bump.
 
 ```
 {
@@ -65,7 +65,9 @@ Everything is one JSON blob. In Electron it saves to `~/Documents/Scribe/` (manu
           drafts: { "draft1": Draft, "<uid>": Draft, ... },
           notes: { plot: NoteFile[], characters: NoteFile[], settings: NoteFile[], misc: NoteFile[] },
           killedDarlings: KilledDarling[],
-          goals: Goals,
+          goals: Goals,                // WORD COUNT goals, unrelated to sceneGoals
+          sceneGoals: { [sceneId]: { overall, scene, author } },                    // author's, shared by all drafts
+          sceneGoalGuesses: { [sceneId]: { overall, scene, author, sourceHash } },  // AI's blind reading, cached
         }
       ]
     }
@@ -125,7 +127,7 @@ Snapshot {
 }
 ```
 
-**HTML helpers** (top of file): `plainTextToHtml(text)` (wraps legacy plain text, passes through existing HTML), `htmlToText(html)` (strips tags/entities — used for word count, AI prompts, find/replace), and `replaceInHtml(...)` (replaces a match inside HTML while preserving inline formatting).
+**HTML helpers** (top of file): `plainTextToHtml(text)` (wraps legacy plain text, passes through existing HTML), `htmlToText(html)` (strips tags/entities — used for word count, AI prompts, find/replace), and `replaceTextInHtml(...)` / `replaceAllTextInHtml(...)` (replace matches inside HTML while preserving inline formatting).
 
 ### NoteFile shape
 
@@ -494,6 +496,18 @@ If a character note declares the alias **`narrator`** (priority ≥ 2, i.e. as a
 
 ---
 
+## Scene goals
+
+`SceneGoalsPanel` sits at the top of the right panel in every draft. It holds three editable goals per scene: the MC's overall goal, the MC's goal in this scene, and the author's goal. Rewrite/edit drafts add an "AI's read" column beside them.
+
+- **Shared across drafts:** stored on the manuscript, keyed by scene id (ids are the same in every draft). Don't move them onto the scene object, which is cloned per draft.
+- **The AI must never see the author's goals.** `buildSceneGoalPrompt(sceneText)` takes only the scene text. Don't add goals, notes, or other context to it.
+- **"Original scene"** = `getOriginalScene()`: the scene's text in the earliest draft before the active one that has any (normally Draft 1).
+- **When it calls the API:** once automatically, the first time a scene is opened in a rewrite/edit draft; after that only via "Read again". `sourceHash` detects that the original changed, which shows a note but doesn't re-read by itself.
+- A goal the author hasn't filled in stays blank; the AI's read still shows.
+
+---
+
 ## Scene version snapshots (History)
 
 Each scene keeps a `snapshots[]` array of restorable versions. The toolbar shows `🕘 History (N)`.
@@ -545,7 +559,7 @@ The data format has gone through three versions:
 
 New fields added after v3 (`killedDarlings`, `goals`, scene `snapshots`, `settings.personalCrutchWords`) are accessed with `|| []` / `|| {}` defaults so existing manuscripts load fine without migration.
 
-**Projects wrapper (post-v3, no key bump):** The top level moved from `{ manuscripts, activeManuscriptId }` to `{ projects[], activeProjectId, settings }`. `normalizeData(saved)` runs on every load: if `saved.projects` is missing, it wraps the legacy `manuscripts` array into a single "My Project". It also runs `migratePerManuscript` on each manuscript and force-sets `activeProjectId = null` so the app launches on the projects page. This was done by normalization rather than a `v4` key bump, so the key is still `writersapp_data_v3`.
+**Projects wrapper (post-v3, no key bump):** The top level moved from `{ manuscripts, activeManuscriptId }` to `{ projects[], activeProjectId, settings }`. `migrateLoadedData(saved)` runs on every load: if `saved.projects` is missing, it wraps the legacy `manuscripts` array into a single "My Project". It also runs `migratePerManuscript` on each manuscript and force-sets `activeProjectId = null` so the app launches on the projects page. This was done by normalization rather than a `v4` key bump, so the key is still `writersapp_data_v3`.
 
 **Content format:** legacy plain-text scene/note content is upgraded to HTML lazily via `plainTextToHtml()` (it passes through anything already containing tags), so there's no one-time content migration.
 

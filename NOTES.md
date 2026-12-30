@@ -114,6 +114,7 @@ Scene {
   dailyWords: { "YYYY-M-D": number },   // words written on each day (per scene, can decrease)
   timestamps: { [charIndex]: number },  // when each character was written (Draft 1 only, used for 12-hour lock)
   prevDraftContent: string,       // snapshot of parent draft's content at creation time (draft_n only)
+  rewriteSummary: { text, sourceHash },  // AI summary of prevDraftContent (rewrite drafts only, see "Rewrite summaries")
   snapshots: Snapshot[],          // restorable version history (see "Scene version snapshots")
 }
 
@@ -517,6 +518,18 @@ The app runs on an older Intel Mac, and `WritingApp` re-renders on every keystro
 - **"Original scene"** = `getOriginalScene()`: the scene's text in the earliest draft before the active one that has any (normally Draft 1).
 - **When it calls the API:** once automatically, the first time a scene is opened in a rewrite/edit draft; after that only via "Read again". `sourceHash` detects that the original changed, which shows a note but doesn't re-read by itself.
 - A goal the author hasn't filled in stays blank; the AI's read still shows.
+
+---
+
+## Rewrite summaries
+
+`RewriteSummaryBox` is pinned above the editor in rewrite drafts and summarizes the scene's `prevDraftContent`.
+
+- **Written once, then saved** on the rewrite draft's scene (`scene.rewriteSummary`). Opening a scene calls the API only if it has no summary yet; after that only "Regenerate" does. A failed regenerate keeps the old summary.
+- `sourceHash` detects that the previous draft changed, which shows a note but doesn't regenerate by itself.
+- `saveRewriteSummary()` finds the scene by manuscript, draft and scene id, so a summary that finishes after the author has moved on still lands in the right place.
+- `createNextDraft()` deletes the copied `rewriteSummary`, because it described the draft before.
+- **Size:** at most 10 lines (`17em` at line-height 1.7), then it scrolls. Collapsed/expanded is one setting for all scenes (`settings.rewriteSummaryCollapsed`) and is remembered.
 
 ---
 

@@ -497,6 +497,7 @@ const SCENE_GOAL_FIELDS = [
   { key: "author", label: "My goal as the author", hint: "What this scene needs to do" },
 ];
 const MIN_GOAL_SOURCE_CHARS = 50;
+const MIN_SUMMARY_SOURCE_CHARS = 50;
 const NO_ITEMS = []; // shared empty list, so "nothing" keeps the same identity between renders
 
 // The "original" of a scene: its text in the earliest draft before `draftKey`
@@ -1813,6 +1814,40 @@ function SceneGoalsPanel({ goals, onChange, compare, guess, originalLabel, stale
   );
 }
 
+// ── RewriteSummaryBox ─────────────────────────────────────────────────────────
+// Summary of the previous draft's scene, pinned above the editor in rewrite
+// drafts. Shows at most 10 lines (then scrolls) and can be collapsed.
+const RewriteSummaryBox = memo(function RewriteSummaryBox({ sceneId, sourceLabel, text, loading, message, stale, canGenerate, collapsed, onToggle, onGenerate }) {
+  const MUTED = "#6a6560", SUBTEXT = "#9a9288", ACCENT = "#b0a898";
+  const linkBtn = { background: "transparent", border: "none", padding: 0, color: "#6a9abf", fontSize: 12, cursor: "pointer", fontFamily: "inherit", flexShrink: 0 };
+  return (
+    <div style={{ flexShrink: 0, marginBottom: collapsed ? 12 : 20 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: collapsed ? 0 : 6 }}>
+        <button onClick={onToggle} aria-expanded={!collapsed} title={collapsed ? "Show summary" : "Hide summary"}
+          style={{ background: "transparent", border: "none", padding: "2px 0", margin: 0, color: ACCENT, fontSize: 11, textTransform: "uppercase", letterSpacing: "0.1em", cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
+          <span style={{ display: "inline-block", width: 16 }}>{collapsed ? "▶" : "▼"}</span>{sourceLabel} summary{collapsed ? "" : " — rewrite from memory below"}
+        </button>
+        <span style={{ marginLeft: "auto" }} />
+        {loading && <span style={{ fontSize: 12, color: SUBTEXT, fontStyle: "italic", flexShrink: 0 }}>{text ? "Regenerating…" : "Writing summary…"}</span>}
+        {!loading && canGenerate && (
+          <button onClick={onGenerate} style={linkBtn}>{text ? "↻ Regenerate" : "Generate summary"}</button>
+        )}
+      </div>
+      {!collapsed && (
+        <div style={{ background: "#1a1917", border: "1px solid #3a3830", borderRadius: 8, padding: "12px 10px 12px 16px", fontSize: 13, lineHeight: 1.7, color: "#d4cdc4" }}>
+          {/* 17em = 10 lines at line-height 1.7 */}
+          <div key={sceneId} className="rewrite-summary-scroll" tabIndex={0} aria-label="Scene summary" style={{ maxHeight: "17em", overflowY: "auto", paddingRight: 8, outline: "none", opacity: loading && text ? 0.6 : 1 }}>
+            {text || <span style={{ color: MUTED, fontStyle: "italic" }}>{loading ? "Writing summary…" : message || "No summary yet."}</span>}
+          </div>
+          {text && !loading && (message || stale) && (
+            <div style={{ marginTop: 8, fontSize: 11.5, color: SUBTEXT }}>{message || `${sourceLabel} has changed since this summary was written.`}</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
 // ── InsightsPanel ─────────────────────────────────────────────────────────────
 // Right-panel prose analytics: adverbs, passive voice, dialogue ratio,
 // sentence-length variety, and character presence. Click a metric to highlight
@@ -2006,7 +2041,7 @@ export default function WritingApp() {
   const [wordsWorthDraftMode, setWordsWorthDraftMode] = useState(null); // "sentence_finish"|"sentence"|"paragraph"
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSuggestions, setAiSuggestions] = useState([]);
-  const [rewriteSummary, setRewriteSummary] = useState("");
+  const [summaryStatus, setSummaryStatus] = useState({}); // `${draftKey}:${sceneId}` -> { loading } | { error }
   const [goalReadStatus, setGoalReadStatus] = useState({}); // sceneId -> { loading } | { error }
   // sentence-opener analysis (Draft-Editing view)
   const [openerHighlightOn, setOpenerHighlightOn] = useState(true);
@@ -2096,6 +2131,14 @@ export default function WritingApp() {
   const canReadGoals = !!originalScene && originalScene.text.length >= MIN_GOAL_SOURCE_CHARS && isOnline && (!IS_ELECTRON || !!apiKey);
   const activeGoalGuess = activeManuscript?.sceneGoalGuesses?.[activeSceneId] || null;
   const activeGoalStatus = goalReadStatus[activeSceneId] || null;
+  // Rewrite summary: saved on the rewrite draft's scene as { text, sourceHash }.
+  const summarySource = isRewriteMode ? activeScene?.prevDraftContent || "" : "";
+  const summarySourceText = useMemo(() => htmlToText(summarySource).trim(), [summarySource]);
+  const summarySourceHash = useMemo(() => hashText(summarySourceText), [summarySourceText]);
+  const savedSummary = (isRewriteMode && activeScene?.rewriteSummary) || null;
+  const activeSummaryStatus = summaryStatus[`${activeManuscript?.activeDraft}:${activeSceneId}`] || null;
+  const canSummarize = isRewriteMode && !!activeScene && summarySourceText.length >= MIN_SUMMARY_SOURCE_CHARS && isOnline && (!IS_ELECTRON || !!apiKey);
+  const summaryCollapsed = !!data.settings?.rewriteSummaryCollapsed;
   const activeNoteFile = activeNote && activeManuscript
     ? (activeManuscript.notes[activeNote.section] || []).find((f) => f.id === activeNote.fileId)
     : null;
@@ -2595,11 +2638,12 @@ export default function WritingApp() {
     return "";
   }
 
-  async function loadRewriteSummary(rawContent, prevDraftLabel) {
-    const content = htmlToText(rawContent);
-    if (!content || content.trim().length < 50) { setRewriteSummary(`This scene is empty in ${prevDraftLabel || "the previous draft"} — write something there first!`); return; }
-    if (!isOnline) { setRewriteSummary("You're offline. Rewrite summaries need an internet connection."); return; }
-    setAiLoading(true); setRewriteSummary("");
+  // Summarize the previous draft's scene. The result is saved with the book, so it
+  // is written once and only replaced when the author asks. Saved by manuscript,
+  // draft and scene id, so it lands in the right place even if they've moved on.
+  async function generateRewriteSummary(manuscriptId, draftKey, sceneId, content) {
+    const statusKey = `${draftKey}:${sceneId}`;
+    setSummaryStatus((s) => ({ ...s, [statusKey]: { loading: true } }));
     try {
       // Scale the requested length with the scene so multi-beat scenes get fully
       // covered (≈1 sentence per major beat), and send the WHOLE scene — never a
@@ -2619,6 +2663,7 @@ export default function WritingApp() {
       } else {
         const resp = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
         const d = await resp.json();
+        if (!resp.ok) throw new Error(d?.error?.message || `API ${resp.status}`);
         text = d.content?.find((c) => c.type === "text")?.text || "";
       }
       // Strip any leading markdown heading / label the model adds despite instructions
@@ -2627,9 +2672,51 @@ export default function WritingApp() {
         .replace(/^\s*#{1,6}\s.*(?:\r?\n)+/, "")            // leading "# Heading" line
         .replace(/^\s*\**\s*(scene\s+)?summary\s*\**\s*:?\s*(?:\r?\n)+/i, "") // "Summary:" label line
         .trim();
-      setRewriteSummary(clean);
-    } catch (err) { setRewriteSummary(`Couldn't load summary: ${err?.message || err}`); }
-    setAiLoading(false);
+      if (!clean) throw new Error("The AI sent back an empty summary.");
+      saveRewriteSummary(manuscriptId, draftKey, sceneId, { text: clean, sourceHash: hashText(content) });
+      setSummaryStatus((s) => ({ ...s, [statusKey]: null }));
+    } catch (err) {
+      setSummaryStatus((s) => ({ ...s, [statusKey]: { error: err?.message || String(err) } }));
+    }
+  }
+
+  // Looks through every project, not just the open one: the author may have gone
+  // back to the projects page while the summary was being written.
+  function saveRewriteSummary(manuscriptId, draftKey, sceneId, rewriteSummary) {
+    setData((prev) => ({
+      ...prev,
+      projects: prev.projects.map((p) => !p.manuscripts.some((m) => m.id === manuscriptId) ? p : {
+        ...p, manuscripts: p.manuscripts.map((m) => {
+          const draft = m.id === manuscriptId && m.drafts[draftKey];
+          if (!draft) return m;
+          const acts = draft.acts.map((a) => ({ ...a, chapters: a.chapters.map((c) => !c.scenes.some((sc) => sc.id === sceneId) ? c : {
+            ...c, scenes: c.scenes.map((sc) => sc.id !== sceneId ? sc : { ...sc, rewriteSummary }),
+          }) }));
+          return { ...m, drafts: { ...m.drafts, [draftKey]: { ...draft, acts } } };
+        }),
+      }),
+    }));
+  }
+
+  // Write it automatically the first time a scene is opened in a rewrite draft.
+  // After that (or after an error) only the button does.
+  useEffect(() => {
+    if (!canSummarize || savedSummary || activeSummaryStatus) return;
+    generateRewriteSummary(activeManuscript.id, activeManuscript.activeDraft, activeSceneId, summarySourceText);
+  }, [canSummarize, savedSummary, activeSummaryStatus, activeSceneId]);
+
+  function rewriteSummaryMessage() {
+    if (activeSummaryStatus?.loading) return "";
+    if (activeSummaryStatus?.error) return `Couldn't write the summary: ${activeSummaryStatus.error}`;
+    if (savedSummary) return "";
+    if (summarySourceText.length < MIN_SUMMARY_SOURCE_CHARS) return `This scene is empty or very short in ${prevDraft?.label || "the previous draft"}, so there's nothing to summarize yet.`;
+    if (!isOnline) return "You're offline. Rewrite summaries need an internet connection.";
+    if (IS_ELECTRON && !apiKey) return "Add your API key (🔑) to get a summary.";
+    return "";
+  }
+
+  function toggleSummaryCollapsed() {
+    setData((prev) => ({ ...prev, settings: { ...(prev.settings || {}), rewriteSummaryCollapsed: !prev.settings?.rewriteSummaryCollapsed } }));
   }
 
   // ── Wordsworth writing helpers ──
@@ -2858,7 +2945,6 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
         setActiveKilledDarlingId(null);
         setActiveStructureView(null);
         setAiSuggestions([]);
-        setRewriteSummary("");
         setSelectedCrutchId(null);
         setShowBackupsModal(false);
       } else {
@@ -2880,12 +2966,11 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
   function handleSceneSelect(sceneId) {
     // Auto-snapshot the scene we're leaving (throttled + deduped inside).
     if (activeSceneId && activeSceneId !== sceneId) takeSceneSnapshot(activeSceneId, { auto: true });
-    setActiveSceneId(sceneId); setActiveNote(null); setActiveKilledDarlingId(null); setActiveStructureView(null); setAiSuggestions([]); setRewriteSummary(""); setSelectedCrutchId(null); setSelectedInsight(null);
+    setActiveSceneId(sceneId); setActiveNote(null); setActiveKilledDarlingId(null); setActiveStructureView(null); setAiSuggestions([]); setSelectedCrutchId(null); setSelectedInsight(null);
     if (!activeManuscript || !activeDraft) return;
     const scene = findSceneInDraft(activeDraft, sceneId);
     if (!scene) return;
     if (isEditMode) loadAiSuggestions(scene.content);
-    else if (isRewriteMode) { const pk = getPrevDraftKey(activeManuscript, activeManuscript.activeDraft); loadRewriteSummary(scene.prevDraftContent || "", pk ? activeManuscript.drafts[pk]?.label : "previous draft"); }
   }
 
   // ── notes helpers ──
@@ -2993,7 +3078,7 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
   // ── project / navigation helpers ──
   function resetActiveSelections() {
     setActiveSceneId(null); setActiveNote(null); setActiveKilledDarlingId(null);
-    setActiveStructureView(null); setAiSuggestions([]); setRewriteSummary("");
+    setActiveStructureView(null); setAiSuggestions([]);
     setSelectedCrutchId(null); setSidebarExpanded({});
   }
   function goToProjects() { setData((p) => ({ ...p, activeProjectId: null })); resetActiveSelections(); }
@@ -3070,6 +3155,7 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
     newDraft.label = `Draft ${newDraftNumber} — ${newDraftType === "edit" ? "Edit" : "Rewrite"}`;
     forEachScene(newDraft, (sc) => {
       sc.prevDraftContent = sc.content;
+      delete sc.rewriteSummary; // it described the draft before this one
       if (newDraftType === "rewrite") sc.content = "";
       sc.dailyWords = {}; sc.timestamps = {}; sc.wordCount = countWords(sc.content);
     });
@@ -3096,7 +3182,7 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
       ),
     }));
     setShowDeleteDraftModal(false);
-    setActiveSceneId(null); setAiSuggestions([]); setRewriteSummary("");
+    setActiveSceneId(null); setAiSuggestions([]);
   }
 
   function killScene(actId, chapterId, sceneId) {
@@ -3272,7 +3358,7 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
     if (m.sceneId !== activeSceneId) {
       pendingSelectRef.current = { query: findQuery, occurrenceInScene: m.occurrenceInScene };
       setActiveSceneId(m.sceneId); setActiveNote(null); setActiveKilledDarlingId(null); setActiveStructureView(null);
-      setAiSuggestions([]); setRewriteSummary("");
+      setAiSuggestions([]);
     } else {
       requestAnimationFrame(() => {
         const ed = tiptapEditorRef.current;
@@ -3373,7 +3459,7 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
 
   function switchDraft(draftKey) {
     setProjData((prev) => ({ ...prev, manuscripts: prev.manuscripts.map((m) => m.id !== prev.activeManuscriptId ? m : { ...m, activeDraft: draftKey }) }));
-    setActiveSceneId(null); setActiveKilledDarlingId(null); setActiveStructureView(null); setAiSuggestions([]); setRewriteSummary("");
+    setActiveSceneId(null); setActiveKilledDarlingId(null); setActiveStructureView(null); setAiSuggestions([]);
   }
 
   function mutateActiveDraft(manuscriptId, fn) {
@@ -3568,12 +3654,13 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
     input: { width: "100%", background: CB, border: "1px solid #3a3830", borderRadius: 6, padding: "9px 12px", color: TEXT, fontSize: 14, fontFamily: "inherit", boxSizing: "border-box", marginTop: 6 },
     btnPrimary: { padding: "9px 20px", background: ACCENT, border: "none", borderRadius: 6, color: "#fff", fontSize: 14, cursor: "pointer", fontFamily: "inherit" },
     btnGhost: { padding: "9px 20px", background: "transparent", border: "1px solid #3a3830", borderRadius: 6, color: "#6a6560", fontSize: 14, cursor: "pointer", fontFamily: "inherit" },
-    rewriteBox: { background: C, border: "1px solid #3a3830", borderRadius: 8, padding: 16, marginBottom: 20, fontSize: 13, lineHeight: 1.7, color: "#d4cdc4" },
     notesArea: { flex: 1, background: "transparent", border: "none", outline: "none", color: "#c8c8e0", fontSize: 14, fontFamily: "'Courier New', monospace", lineHeight: 1.7, resize: "none", width: "100%", minHeight: 0 },
   };
 
   const draftTypeCard = (type) => ({ flex: 1, padding: 16, borderRadius: 8, border: `2px solid ${newDraftType === type ? ACCENT : BORDER}`, cursor: "pointer", background: newDraftType === type ? ACTIVE_BG : "transparent", transition: "all 0.15s" });
 
+  const onToggleSummary = useStableHandler(toggleSummaryCollapsed);
+  const onGenerateSummary = useStableHandler(() => generateRewriteSummary(activeManuscript.id, activeManuscript.activeDraft, activeSceneId, summarySourceText));
   const onOpenerClusterClick = useStableHandler(scrollToOpenerCluster);
   const onDismissCrutch = useStableHandler(dismissCrutch);
   const onAddPersonalCrutch = useStableHandler(addPersonalCrutchWord);
@@ -3692,6 +3779,7 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
       <style>{`
         @keyframes shake{0%,100%{transform:translateX(0)}20%{transform:translateX(-6px)}40%{transform:translateX(6px)}60%{transform:translateX(-4px)}80%{transform:translateX(4px)}}
         ::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:#2e2c29;border-radius:2px}
+        .rewrite-summary-scroll::-webkit-scrollbar{width:6px}.rewrite-summary-scroll::-webkit-scrollbar-thumb{background:#5a5550;border-radius:3px}
         button:hover{opacity:0.85}
         .note-file-row:hover .note-file-rename{opacity:1!important}
         .proj-card:hover{border-color:#5a5650!important}
@@ -4242,16 +4330,18 @@ CRITICAL RULES FOR YOUR OUTPUT — you MUST follow all of these:
             <div style={S.editorArea}>
               <div style={S.editorMain}>
                 {isRewriteMode && (
-                  <div style={{ marginBottom: 4 }}>
-                    <div style={{ fontSize: 11, color: ACCENT, marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.1em" }}>
-                      ✦ {prevDraft?.label || "Previous draft"} summary — rewrite from memory below
-                    </div>
-                    <div style={S.rewriteBox}>
-                      {aiLoading ? <span style={{ color: MUTED, fontStyle: "italic" }}>Loading summary…</span>
-                        : rewriteSummary ? rewriteSummary
-                          : <button style={{ ...S.btnGhost, fontSize: 12, padding: "4px 12px" }} onClick={() => loadRewriteSummary(activeScene.prevDraftContent || "", prevDraft?.label)}>Load summary</button>}
-                    </div>
-                  </div>
+                  <RewriteSummaryBox
+                    sceneId={activeSceneId}
+                    sourceLabel={prevDraft?.label || "Previous draft"}
+                    text={savedSummary?.text || ""}
+                    loading={!!activeSummaryStatus?.loading}
+                    message={rewriteSummaryMessage()}
+                    stale={!!savedSummary && savedSummary.sourceHash !== summarySourceHash}
+                    canGenerate={canSummarize}
+                    collapsed={summaryCollapsed}
+                    onToggle={onToggleSummary}
+                    onGenerate={onGenerateSummary}
+                  />
                 )}
                 <SceneEditor
                   sceneId={activeSceneId}
